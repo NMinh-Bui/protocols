@@ -3,9 +3,9 @@
 static const MotorCommandSpec command_specs[] = {
     [MOTOR_MSG_SET_DUTY] = MOTOR_SET_DUTY_SPEC,
     [MOTOR_MSG_MOVE_RELATIVE] = MOTOR_MOVE_RELATIVE_SPEC,
+    [MOTOR_MSG_MOVE_ABSOLUTE] = MOTOR_MOVE_ABSOLUTE_SPEC,
     [MOTOR_MSG_STOP] = MOTOR_STOP_SPEC,
     [MOTOR_MSG_KEEPALIVE] = MOTOR_KEEPALIVE_SPEC,
-    [MOTOR_MSG_GET_STATUS] = MOTOR_GET_STATUS_SPEC,
     [MOTOR_MSG_CLEAR_FAULT] = MOTOR_CLEAR_FAULT_SPEC,
     [MOTOR_MSG_SET_SPEED] = MOTOR_SET_SPEED_SPEC,
     [MOTOR_MSG_SET_ENCODER_COUNTS] = MOTOR_SET_ENCODER_COUNTS_SPEC,
@@ -21,61 +21,138 @@ static const MotorCommandSpec *find_spec(MotorMessageId id) {
         ? &command_specs[id] : NULL;
 }
 
-/* Check whether the command value fits its serialized field. */
-static bool value_fits(MotorPayloadLayout layout, int32_t value) {
+/* Return whether this command uses the motor selection bitmap. */
+static bool is_batch_spec(const MotorCommandSpec *spec) {
+    return spec->layout >= MOTOR_PAYLOAD_AXES_EMPTY;
+}
+
+/* Array layouts return a result for each fixed motor position. */
+bool MotorMessage_IsBatch(MotorMessageId id) {
+    const MotorCommandSpec *spec = find_spec(id);
+    return spec != NULL && is_batch_spec(spec);
+}
+
+/* Require at least one motor and leave the two upper bits reserved. */
+static bool valid_axis_mask(uint8_t mask) {
+    return mask != 0U && (mask & ~MOTOR_AXIS_MASK_ALL) == 0U;
+}
+
+/* Write one motor record, checking only whether it fits the wire fields. */
+static bool encode_axis(MotorPayloadLayout layout, const MotorCommandAxis *axis, uint8_t *data) {
+    int32_t value = axis->value;
     switch (layout) {
-    case MOTOR_PAYLOAD_MOTOR_I8:
-        return value >= INT8_MIN && value <= INT8_MAX;
-    case MOTOR_PAYLOAD_MOTOR_I16:
-        return value >= INT16_MIN && value <= INT16_MAX;
-    case MOTOR_PAYLOAD_MOTOR_U16:
-        return value >= 0 && value <= UINT16_MAX;
+    case MOTOR_PAYLOAD_AXES_I8:
+    case MOTOR_PAYLOAD_AXES_TIMED_I8:
+        if (value < INT8_MIN || value > INT8_MAX) {
+            return false;
+        }
+        data[0] = (uint8_t)value;
+        if (layout == MOTOR_PAYLOAD_AXES_TIMED_I8) {
+            Wire_Write(data + 1, 4, axis->parameter);
+        }
+        break;
+    case MOTOR_PAYLOAD_AXES_U16:
+        if (value < 0 || value > UINT16_MAX) {
+            return false;
+        }
+        Wire_Write(data, 2, (uint16_t)value);
+        break;
+    case MOTOR_PAYLOAD_AXES_ANGLE_LIMIT:
+        if (value < INT16_MIN || value > INT16_MAX || axis->parameter > UINT16_MAX) {
+            return false;
+        }
+        Wire_Write(data, 2, (uint16_t)value);
+        Wire_Write(data + 2, 2, axis->parameter);
+        break;
     default:
-        return true;
+        break;
+    }
+    return true;
+}
+
+/* Read one motor record; the application checks whether its values can be applied. */
+static void decode_axis(MotorPayloadLayout layout, const uint8_t *data, MotorCommandAxis *axis) {
+    switch (layout) {
+    case MOTOR_PAYLOAD_AXES_I8:
+        axis->value = (int32_t)Wire_ReadSigned(data, 1);
+        break;
+    case MOTOR_PAYLOAD_AXES_TIMED_I8:
+        axis->value = (int32_t)Wire_ReadSigned(data, 1);
+        axis->parameter = (uint32_t)Wire_ReadUnsigned(data + 1, 4);
+        break;
+    case MOTOR_PAYLOAD_AXES_U16:
+        axis->value = (int32_t)Wire_ReadUnsigned(data, 2);
+        break;
+    case MOTOR_PAYLOAD_AXES_ANGLE_LIMIT:
+        axis->value = (int32_t)Wire_ReadSigned(data, 2);
+        axis->parameter = (uint32_t)Wire_ReadUnsigned(data + 2, 2);
+        break;
+    default:
+        break;
     }
 }
 
-/* Write a command using the layout associated with its message ID. */
+/* Write the command and serialize any motor records in M1 through M6 order. */
 bool MotorMessage_EncodeCommand(const MotorCommand *command, uint32_t sequence, ProtocolFrame *frame) {
     const MotorCommandSpec *spec = find_spec(command->id);
     if (!spec) {
         return false;
     }
-    int32_t value = spec->length > 1U ? command->value : 0;
-    if (!value_fits(spec->layout, value)) {
-        return false;
-    }
-    MotorMessage_SetHeader(frame, sequence, command->id, spec->length);
-    if (spec->layout == MOTOR_PAYLOAD_FIXED_BYTE) {
+    uint8_t length = spec->length;
+    if (spec->layout == MOTOR_PAYLOAD_OPTIONAL_U8) {
+        length = command->scenario == 0 ? 0U : spec->length;
+        if (length != 0U) {
+            frame->payload[0] = command->scenario;
+        }
+    } else if (spec->layout == MOTOR_PAYLOAD_FIXED_BYTE) {
         frame->payload[0] = spec->fixed_byte;
-    } else if (spec->layout != MOTOR_PAYLOAD_EMPTY) {
-        frame->payload[0] = command->motor;
-        if (spec->length > 1U) {
-            Wire_Write(&frame->payload[1], spec->length - 1U, (uint64_t)value);
+    } else if (is_batch_spec(spec)) {
+        if (!valid_axis_mask(command->axis_mask)) {
+            return false;
+        }
+        frame->payload[0] = command->axis_mask;
+        unsigned width = (length - MOTOR_AXIS_MASK_LENGTH) / MOTOR_PROTOCOL_AXES;
+        for (unsigned i = 0; width != 0U && i < MOTOR_PROTOCOL_AXES; ++i) {
+            uint8_t *record = &frame->payload[MOTOR_AXIS_MASK_LENGTH + i * width];
+            if ((command->axis_mask & (1U << i)) != 0U) {
+                if (!encode_axis(spec->layout, &command->axes[i], record)) {
+                    return false;
+                }
+            } else {
+                Wire_Write(record, width, 0U);
+            }
         }
     }
+    MotorMessage_SetHeader(frame, sequence, command->id, length);
     return true;
 }
 
-/* Validate and decode the command payload before application-level checks. */
+/* Validate the payload layout before handing a command to the application. */
 MotorResult MotorMessage_DecodeCommand(const ProtocolFrame *frame, MotorCommand *command) {
     const MotorCommandSpec *spec = find_spec(frame->id);
     if (!spec) {
         return MOTOR_RESULT_UNSUPPORTED_ID;
     }
-    if (frame->length != spec->length ||
+    bool optional = spec->layout == MOTOR_PAYLOAD_OPTIONAL_U8;
+    if ((frame->length != spec->length && !(optional && frame->length == 0U)) ||
         (spec->layout == MOTOR_PAYLOAD_FIXED_BYTE && frame->payload[0] != spec->fixed_byte)) {
         return MOTOR_RESULT_BAD_PAYLOAD;
     }
     *command = (MotorCommand){.id = frame->id};
-    if (spec->layout == MOTOR_PAYLOAD_EMPTY || spec->layout == MOTOR_PAYLOAD_FIXED_BYTE) {
-        return MOTOR_RESULT_OK;
-    }
-    command->motor = frame->payload[0];
-    if (spec->layout == MOTOR_PAYLOAD_MOTOR_U16) {
-        command->value = (int32_t)Wire_ReadUnsigned(&frame->payload[1], 2);
-    } else if (spec->length > 1U) {
-        command->value = (int32_t)Wire_ReadSigned(&frame->payload[1], spec->length - 1U);
+    if (optional) {
+        command->scenario = frame->length != 0U ? frame->payload[0] : 0;
+    } else if (is_batch_spec(spec)) {
+        command->axis_mask = frame->payload[0];
+        if (!valid_axis_mask(command->axis_mask)) {
+            return MOTOR_RESULT_BAD_PAYLOAD;
+        }
+        unsigned width = (frame->length - MOTOR_AXIS_MASK_LENGTH) / MOTOR_PROTOCOL_AXES;
+        for (unsigned i = 0; width != 0U && i < MOTOR_PROTOCOL_AXES; ++i) {
+            if ((command->axis_mask & (1U << i)) != 0U) {
+                decode_axis(spec->layout, &frame->payload[MOTOR_AXIS_MASK_LENGTH + i * width],
+                            &command->axes[i]);
+            }
+        }
     }
     return MOTOR_RESULT_OK;
 }

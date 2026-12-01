@@ -1,11 +1,11 @@
 #ifndef MOTOR_PROTOCOL_STOP_H
 #define MOTOR_PROTOCOL_STOP_H
 
-#include "message_support.h"
+#include "../message_support.h"
 
 /* ASCII S (0x53) requests a stop on all motors. */
 enum {
-    MOTOR_MSG_STOP = 0x03,
+    MOTOR_MSG_STOP = 0x04,
     MOTOR_STOP_LENGTH = 1,
     MOTOR_STOP_TOKEN = 0x53
 };

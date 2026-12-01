@@ -1,7 +1,7 @@
 #ifndef MOTOR_PROTOCOL_MOTION_EVENT_H
 #define MOTOR_PROTOCOL_MOTION_EVENT_H
 
-#include "message_support.h"
+#include "../message_support.h"
 
 /* Reports a start or stop transition for one motor. */
 enum {
