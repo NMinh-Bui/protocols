@@ -12,7 +12,7 @@ enum {
 #define CRC_INITIAL 0xFFFFU
 
 /* Accumulate one byte with the reflected CRC-16/MCRF4XX polynomial. */
-static uint16_t crc_step(uint16_t crc, uint8_t byte) {
+static uint16_t Protocol_CrcStep(uint16_t crc, uint8_t byte) {
     crc ^= byte;
     for (unsigned bit = 0; bit < 8U; ++bit) {
         crc = (uint16_t)((crc >> 1U) ^ ((crc & 1U) ? 0x8408U : 0U));
@@ -24,7 +24,7 @@ static uint16_t crc_step(uint16_t crc, uint8_t byte) {
 uint16_t Protocol_Crc(const uint8_t *data, size_t size) {
     uint16_t crc = CRC_INITIAL;
     for (size_t i = 0; i < size; ++i) {
-        crc = crc_step(crc, data[i]);
+        crc = Protocol_CrcStep(crc, data[i]);
     }
     return crc;
 }
@@ -51,7 +51,7 @@ void Protocol_Reset(ProtocolParser *parser) {
 }
 
 /* Treat a marker at the current stream position as a possible new header. */
-static void seek_start(ProtocolParser *parser, uint8_t byte) {
+static void Protocol_SeekStart(ProtocolParser *parser, uint8_t byte) {
     parser->offset = byte == PROTOCOL_SOF ? LENGTH_OFFSET : 0U;
 }
 
@@ -60,12 +60,12 @@ bool Protocol_PushByte(ProtocolParser *parser, uint8_t byte) {
     uint8_t offset = parser->offset;
     ProtocolFrame *frame = &parser->frame;
     if (offset == 0U) {
-        seek_start(parser, byte);
+        Protocol_SeekStart(parser, byte);
         return false;
     }
     if (offset == LENGTH_OFFSET) {
         if (byte > PROTOCOL_MAX_PAYLOAD) {
-            seek_start(parser, byte);
+            Protocol_SeekStart(parser, byte);
             return false;
         }
         frame->length = byte;
@@ -85,11 +85,11 @@ bool Protocol_PushByte(ProtocolParser *parser, uint8_t byte) {
             Protocol_Reset(parser);
             return true;
         }
-        seek_start(parser, byte);
+        Protocol_SeekStart(parser, byte);
         return false;
     }
     if (offset < PAYLOAD_OFFSET + frame->length) {
-        parser->crc = crc_step(parser->crc, byte);
+        parser->crc = Protocol_CrcStep(parser->crc, byte);
     }
     ++parser->offset;
     return false;
